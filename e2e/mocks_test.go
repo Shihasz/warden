@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +38,18 @@ func (l *requestLog) count() int {
 	return len(l.paths)
 }
 
+func (l *requestLog) countPrefix(prefix string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	n := 0
+	for _, p := range l.paths {
+		if strings.HasPrefix(p, prefix) {
+			n++
+		}
+	}
+	return n
+}
+
 // ---------------------------------------------------------------- OSV
 
 type osvSeverity struct {
@@ -58,9 +72,11 @@ type mockOSV struct {
 	server *httptest.Server
 	log    requestLog
 
-	mu     sync.Mutex
-	byPURL map[string][]string
-	vulns  map[string]osvVuln
+	mu       sync.Mutex
+	byPURL   map[string][]string
+	vulns    map[string]osvVuln
+	pageSize int        // 0 means no pagination
+	batches  [][]string // the PURLs in each querybatch request, in order
 }
 
 func newMockOSV(t *testing.T) *mockOSV {
@@ -99,6 +115,7 @@ func (m *mockOSV) handleBatch(w http.ResponseWriter, r *http.Request) {
 			Package struct {
 				PURL string `json:"purl"`
 			} `json:"package"`
+			PageToken string `json:"page_token"`
 		} `json:"queries"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -111,21 +128,64 @@ func (m *mockOSV) handleBatch(w http.ResponseWriter, r *http.Request) {
 		ID string `json:"id"`
 	}
 	type result struct {
-		Vulns []vulnRef `json:"vulns,omitempty"`
+		Vulns         []vulnRef `json:"vulns,omitempty"`
+		NextPageToken string    `json:"next_page_token,omitempty"`
 	}
 	resp := struct {
 		Results []result `json:"results"`
 	}{Results: make([]result, len(req.Queries))}
 
+	purls := make([]string, len(req.Queries))
 	m.mu.Lock()
 	for i, q := range req.Queries {
-		for _, id := range m.byPURL[q.Package.PURL] {
+		purls[i] = q.Package.PURL
+		all := m.byPURL[q.Package.PURL]
+
+		offset := 0
+		if q.PageToken != "" {
+			n, err := strconv.Atoi(strings.TrimPrefix(q.PageToken, "offset:"))
+			if !strings.HasPrefix(q.PageToken, "offset:") || err != nil || n < 0 || n > len(all) {
+				m.mu.Unlock()
+				m.t.Errorf("mock OSV: invalid page token %q for %s", q.PageToken, q.Package.PURL)
+				http.Error(w, "bad page token", http.StatusBadRequest)
+				return
+			}
+			offset = n
+		}
+
+		end := len(all)
+		if m.pageSize > 0 && offset+m.pageSize < end {
+			end = offset + m.pageSize
+			resp.Results[i].NextPageToken = "offset:" + strconv.Itoa(end)
+		}
+		for _, id := range all[offset:end] {
 			resp.Results[i].Vulns = append(resp.Results[i].Vulns, vulnRef{ID: id})
 		}
 	}
+	m.batches = append(m.batches, purls)
 	m.mu.Unlock()
 
 	writeJSON(w, resp)
+}
+
+// SetPageSize makes the mock return at most n vulnerabilities per query
+// per response, handing back a next_page_token for the rest, as the real
+// OSV does for packages with many known vulnerabilities. 0 turns it off.
+func (m *mockOSV) SetPageSize(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.pageSize = n
+}
+
+// Batches returns the PURLs queried by each querybatch request, in order.
+func (m *mockOSV) Batches() [][]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([][]string, len(m.batches))
+	for i, b := range m.batches {
+		out[i] = slices.Clone(b)
+	}
+	return out
 }
 
 func (m *mockOSV) handleVuln(w http.ResponseWriter, r *http.Request) {
